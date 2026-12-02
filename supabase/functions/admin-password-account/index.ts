@@ -79,11 +79,25 @@ Deno.serve(async (req) => {
     // requirement) back to the form exactly like any other createUser failure.
     const customPassword = typeof body.password === "string" ? body.password.trim() : "";
     const pw = customPassword || tempPassword();
+    // TEMP DIAGNOSTIC — remove once the password-policy mismatch is understood.
+    // Never logs the raw password, just enough to prove (or disprove) that it
+    // actually satisfies each character class before it's sent to Supabase.
+    console.log("tempPassword diagnostic", {
+      usedCustomPassword: !!customPassword,
+      length: pw.length,
+      hasLower: /[a-z]/.test(pw),
+      hasUpper: /[A-Z]/.test(pw),
+      hasDigit: /[0-9]/.test(pw),
+      hasSymbol: /[!@#$%^&*()_+\-=[\]{};'\\:"|<>?,./`~]/.test(pw),
+    });
     const { data: created, error: createErr } = await admin.auth.admin.createUser({
       email, password: pw, email_confirm: true,
       app_metadata: { created_via: "platform_admin" },
     });
-    if (createErr) return json({ error: createErr.message }, 400); // e.g. already registered
+    if (createErr) {
+      console.log("createUser error", { message: createErr.message, status: (createErr as any).status, code: (createErr as any).code, name: createErr.name });
+      return json({ error: createErr.message }, 400); // e.g. already registered
+    }
 
     // The trigger has inserted a 'pending' app_users row. Approve with the caller's JWT so is_app_admin() is enforced.
     const { error: apprErr } = await caller.rpc("approve_user", {
