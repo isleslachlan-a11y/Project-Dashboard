@@ -40,6 +40,8 @@ function tempPassword(len = 16) {
 }
 
 Deno.serve(async (req) => {
+  // TEMP DIAGNOSTIC — unconditional, proves which deployed version is actually running.
+  console.log("admin-password-account build marker", "2026-12-02-v2");
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
 
