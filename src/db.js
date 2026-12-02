@@ -135,6 +135,9 @@ function actionFromRow(row) {
   return {
     id: row.id, text: row.body ?? "", owner: row.owner ?? "", due: row.due ?? "", status: row.status, closed: row.closed,
     assigneeId: row.assignee_id ?? null, dueDate: row.due_date ?? null, externalNote: row.external_note ?? "",
+    // A-1: keyed by comment column id -> { id, body, authorName, createdAt }. Filled
+    // in by loadProgramData from action_comments_current, not by this mapper alone.
+    comments: {},
   };
 }
 
@@ -148,6 +151,13 @@ function contactFromRow(row) {
 
 function registerItemFromRow(row) {
   return { id: row.id, name: row.name ?? "", date: row.date ?? "", code: row.code ?? "IP" };
+}
+
+function actionCommentColumnFromRow(row) {
+  return {
+    id: row.id, key: row.key, label: row.label ?? "", sort: row.sort ?? 0,
+    visibleTo: row.visible_to ?? "internal", editableBy: row.editable_by ?? "internal", archived: row.archived ?? false,
+  };
 }
 
 /** Update calls succeed-but-return-zero-rows when RLS filters the row out (no thrown error).
@@ -207,7 +217,7 @@ export async function loadHubPrograms() {
 }
 
 export async function loadProgramData(programId) {
-  const [{ data: program, error: pErr }, { data: projectRows, error: prErr }, { data: priorityRows, error: prioErr }, { data: contactRows, error: cErr }] =
+  const [{ data: program, error: pErr }, { data: projectRows, error: prErr }, { data: priorityRows, error: prioErr }, { data: contactRows, error: cErr }, { data: commentColumnRows, error: ccErr }] =
     await Promise.all([
       supabase.from("programs").select("*").eq("id", programId).single(),
       // active=true by default — archived projects are fetched separately via
@@ -216,36 +226,61 @@ export async function loadProgramData(programId) {
       supabase.from("priorities").select("*").eq("program_id", programId).order("position"),
       // contacts is a single shared table, not scoped per-program — same list everywhere.
       supabase.from("contacts").select("*").order("name"),
+      // A-1: every column (including archived ones — the management UI needs
+      // to see those to un-archive them; the Actions table itself filters to
+      // !archived client-side).
+      supabase.from("action_comment_columns").select("*").eq("program_id", programId).order("sort"),
     ]);
   if (pErr) throw pErr;
   if (prErr) throw prErr;
   if (prioErr) throw prioErr;
   if (cErr) throw cErr;
+  if (ccErr) throw ccErr;
 
   const projectIds = (projectRows ?? []).map((p) => p.id);
   let actionRows = [];
   let itemRows = [];
   let contactRoleRows = [];
+  let currentCommentRows = [];
   if (projectIds.length) {
-    const [{ data: a, error: aErr }, { data: it, error: itErr }, { data: pc, error: pcErr }] = await Promise.all([
+    const [{ data: a, error: aErr }, { data: it, error: itErr }, { data: pc, error: pcErr }, { data: cc, error: ccErr2 }] = await Promise.all([
       supabase.from("actions").select("*").in("project_id", projectIds).order("created_at"),
       supabase.from("register_items").select("*").in("project_id", projectIds).order("sort"),
       // Client PM lives in project_contacts, a join table against the same shared
       // contacts table — not a column on projects, so it's batched here rather
       // than threaded through projectFromRow's row mapping.
       supabase.from("project_contacts").select("project_id, role, contacts(id, name, email, organisation, is_external, receives_reminders, user_id)").in("project_id", projectIds),
+      // A-1: current (latest, non-deleted) comment per action+column — the view
+      // carries project_id (via actions) so it filters the same way as actions/
+      // register_items, in the same batch, with no extra round trip.
+      supabase.from("action_comments_current").select("*").in("project_id", projectIds),
     ]);
     if (aErr) throw aErr;
     if (itErr) throw itErr;
     if (pcErr) throw pcErr;
+    if (ccErr2) throw ccErr2;
     actionRows = a ?? [];
     itemRows = it ?? [];
     contactRoleRows = pc ?? [];
+    currentCommentRows = cc ?? [];
   }
 
   const projects = (projectRows ?? []).map(projectFromRow);
   const byId = new Map(projects.map((p) => [p.id, p]));
-  for (const row of actionRows) byId.get(row.project_id)?.actions.push(actionFromRow(row));
+  const actionsById = new Map();
+  for (const row of actionRows) {
+    const action = actionFromRow(row);
+    actionsById.set(action.id, action);
+    byId.get(row.project_id)?.actions.push(action);
+  }
+  for (const row of currentCommentRows) {
+    const action = actionsById.get(row.action_id);
+    if (action) {
+      action.comments[row.column_id] = {
+        id: row.comment_id, body: row.body ?? "", authorName: row.author_name ?? "", createdAt: row.created_at,
+      };
+    }
+  }
   for (const row of itemRows) {
     const list = row.kind === "milestone" ? "milestones" : "decisions";
     byId.get(row.project_id)?.[list].push(registerItemFromRow(row));
@@ -281,6 +316,7 @@ export async function loadProgramData(programId) {
     priorities,
     projects,
     contacts: (contactRows ?? []).map(contactFromRow),
+    actionCommentColumns: (commentColumnRows ?? []).map(actionCommentColumnFromRow),
   };
 }
 
@@ -453,6 +489,78 @@ export async function updateAction(id, patch) {
 export async function deleteAction(id) {
   const { error } = await supabase.from("actions").delete().eq("id", id);
   if (error) throw new PermissionError("Couldn't remove that action.");
+}
+
+/* ---------- A-1: action comment columns + history ----------
+   Comments are append-only (every commit inserts a row — see
+   0014_action_comments.sql) and NOT routed through createPatchDebouncer:
+   a comment commits once, on blur/Ctrl+Enter, already change-gated by the
+   caller (CommentCell), never per keystroke. */
+
+export async function addActionComment(actionId, columnId, body, authorName) {
+  const { data, error } = await supabase
+    .from("action_comments")
+    .insert({ action_id: actionId, column_id: columnId, body, author_name: authorName })
+    .select()
+    .single();
+  if (error) throw new PermissionError("Couldn't save that comment — you don't have permission to edit this action.");
+  return { id: data.id, body: data.body, authorName: data.author_name ?? "", createdAt: data.created_at };
+}
+
+/** Full history for one action+column, newest first — fetched lazily when a
+    history popover opens, never preloaded for every row. */
+export async function listActionCommentHistory(actionId, columnId) {
+  const { data, error } = await supabase
+    .from("action_comments")
+    .select("*")
+    .eq("action_id", actionId).eq("column_id", columnId)
+    .order("created_at", { ascending: false });
+  if (error) throw new PermissionError("Couldn't load comment history for this action.");
+  return (data ?? []).map((row) => ({
+    id: row.id, body: row.body, authorName: row.author_name ?? "", createdAt: row.created_at,
+    deletedAt: row.deleted_at, deletedByName: row.deleted_by_name ?? "",
+  }));
+}
+
+export async function softDeleteActionComment(commentId, deleterName) {
+  const { error } = await supabase.rpc("soft_delete_action_comment", { p_comment_id: commentId, p_deleter_name: deleterName });
+  if (error) throw new PermissionError(error.message === "not_permitted" ? "Only a program lead or admin can remove a comment." : "Couldn't remove that comment.");
+}
+
+export async function insertActionCommentColumn(programId, { key, label, sort, visibleTo = "internal", editableBy = "internal" }) {
+  const { data, error } = await supabase
+    .from("action_comment_columns")
+    .insert({ program_id: programId, key, label, sort, visible_to: visibleTo, editable_by: editableBy })
+    .select()
+    .single();
+  if (error) throw new PermissionError("Couldn't add that comment column — you may not have permission, or its key is already used in this program.");
+  return actionCommentColumnFromRow(data);
+}
+
+export async function updateActionCommentColumn(id, patch) {
+  const row = {};
+  if ("label" in patch) row.label = patch.label;
+  if ("sort" in patch) row.sort = patch.sort;
+  if ("visibleTo" in patch) row.visible_to = patch.visibleTo;
+  if ("editableBy" in patch) row.editable_by = patch.editableBy;
+  if ("archived" in patch) row.archived = patch.archived;
+  if (Object.keys(row).length === 0) return;
+  await assertWritten(supabase.from("action_comment_columns").update(row).eq("id", id).select("id"), "that comment column");
+}
+
+/** Read-only, lead/admin-only browse of hard-deleted (incl. weekly-rolled) actions —
+    each row's `action`/`comments` jsonb is the full snapshot taken at delete time. */
+export async function listArchivedActions(programId) {
+  const { data, error } = await supabase
+    .from("actions_archive")
+    .select("*")
+    .eq("program_id", programId)
+    .order("archived_at", { ascending: false });
+  if (error) throw new PermissionError("Couldn't load archived actions.");
+  return (data ?? []).map((row) => ({
+    id: row.id, projectId: row.project_id, archivedAt: row.archived_at, archivedReason: row.archived_reason,
+    action: row.action, comments: row.comments ?? [],
+  }));
 }
 
 // contacts.email has a unique index on lower(email) where not null — surface that

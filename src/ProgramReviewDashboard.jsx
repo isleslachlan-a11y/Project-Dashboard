@@ -3,13 +3,14 @@ import {
   LayoutGrid, Circle, ArrowUpRight, ArrowRight, ArrowDownRight,
   Plus, Check, X, Printer, Download, RotateCw, ListChecks, AlertTriangle, LogOut, Users,
   ChevronUp, ChevronDown, BookUser, CalendarDays, MessageSquareText, FlaskConical, Search,
-  ShieldCheck,
+  ShieldCheck, Clock, Archive, Trash2, Settings,
 } from "lucide-react";
 import mapboxgl from "mapbox-gl";
 import "mapbox-gl/dist/mapbox-gl.css";
 import * as db from "./db.js";
 import { formatMoney, parseMoneyInput } from "./format.js";
 import { navigate } from "./router.js";
+import { resolveCommentCommit } from "./commentCell.js";
 // Auth operations (session/password), unlike Postgres reads/writes, go straight
 // through the Supabase client rather than db.js — same split App.jsx already uses
 // for signIn/signOut/getSession.
@@ -226,6 +227,34 @@ export default function ProgramReviewDashboard({ session, onSignOut, programId, 
   const reload = async () => {
     try { setState(await db.loadProgramData(programId)); } catch (e) { notify(e.message); }
   };
+
+  // A-1: comment columns are program-scoped (not per-project, unlike actions
+  // themselves), so their CRUD lives here rather than inside ProjectView.
+  const setCommentColumns = (updater) => setState((s) => ({ ...s, actionCommentColumns: updater(s.actionCommentColumns) }));
+  const addCommentColumn = async (label) => {
+    const trimmed = label.trim();
+    if (!trimmed) return;
+    try {
+      const key = trimmed.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || `column_${Date.now()}`;
+      const col = await db.insertActionCommentColumn(programId, { key, label: trimmed, sort: state.actionCommentColumns.length });
+      setCommentColumns((cols) => [...cols, col]);
+    } catch (e) { notify(e.message); }
+  };
+  const setCommentColumn = (id, patch) => {
+    setCommentColumns((cols) => cols.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+    db.updateActionCommentColumn(id, patch).catch((e) => { notify(e.message); reload(); });
+  };
+  const moveCommentColumn = (id, dir) => {
+    const list = state.actionCommentColumns;
+    const idx = list.findIndex((c) => c.id === id);
+    const targetIdx = idx + dir;
+    if (idx === -1 || targetIdx < 0 || targetIdx >= list.length) return;
+    const a = list[idx], b = list[targetIdx];
+    setCommentColumns(() => moveItem(list, id, dir));
+    db.updateActionCommentColumn(a.id, { sort: targetIdx }).catch((e) => { notify(e.message); reload(); });
+    db.updateActionCommentColumn(b.id, { sort: idx }).catch((e) => { notify(e.message); reload(); });
+  };
+
   const refreshArchived = async () => {
     try { setArchivedProjects(await db.fetchArchivedProjects(programId)); } catch (e) { notify(e.message); }
   };
@@ -531,7 +560,10 @@ export default function ProgramReviewDashboard({ session, onSignOut, programId, 
                   {projectTab === "samples"
                     ? <SamplesView p={active} notify={notify} schedule={schedule} seededProjects={seededProjects} markSeeded={setSeededProjects} ensureSampleSeed={ensureSampleSeed} />
                     : <ProjectView p={active} program={state.program} contacts={state.contacts} addContact={addContact} setProject={setProject} schedule={schedule} notify={notify} reload={reload}
-                        isLead={isLead} archiveProject={archiveProject} setClientPm={setClientPm} removeClientPm={removeClientPm} />}
+                        isLead={isLead} archiveProject={archiveProject} setClientPm={setClientPm} removeClientPm={removeClientPm}
+                        isAppAdmin={isAppAdmin} commentColumns={state.actionCommentColumns} currentUserEmail={session.user.email}
+                        addCommentColumn={addCommentColumn} setCommentColumn={setCommentColumn} moveCommentColumn={moveCommentColumn}
+                        listArchivedActions={() => db.listArchivedActions(programId)} />}
                 </ProjectErrorBoundary>
               )}
           </main>
@@ -604,7 +636,11 @@ function Inp({ value, onChange, placeholder, className = "", center }) {
 // changing (ResizeObserver, not a window resize listener, since these sit in a CSS
 // grid whose column tracks can change width when a sibling wraps, not just on
 // viewport resize).
-function AutoText({ value, onChange, placeholder, className = "", submitOnEnter = false }) {
+// onBlur/onKeyDown (A-1): optional passthrough for a caller that needs its own
+// commit timing (e.g. CommentCell commits on blur/Ctrl+Enter, not per keystroke
+// like every other AutoText caller) — both no-op by default, so every existing
+// caller is unaffected.
+function AutoText({ value, onChange, placeholder, className = "", submitOnEnter = false, onBlur, onKeyDown }) {
   const ref = useRef(null);
 
   const resize = () => {
@@ -628,10 +664,11 @@ function AutoText({ value, onChange, placeholder, className = "", submitOnEnter 
     if (e.key === "Escape") e.target.blur();
     else if (e.key === "Enter" && submitOnEnter && !e.shiftKey) { e.preventDefault(); e.target.blur(); }
     // Shift+Enter always falls through to the textarea's own default newline insertion.
+    onKeyDown?.(e);
   };
 
   return (
-    <textarea ref={ref} rows={1} value={value} onChange={(e) => onChange(e.target.value)} onKeyDown={handleKeyDown}
+    <textarea ref={ref} rows={1} value={value} onChange={(e) => onChange(e.target.value)} onKeyDown={handleKeyDown} onBlur={onBlur}
       placeholder={placeholder}
       className={`bg-transparent outline-none rounded px-1 -mx-1 focus:bg-gray-100 resize-none overflow-hidden w-full break-words ${className}`} />
   );
@@ -1451,7 +1488,7 @@ function ChangePasswordDialog({ onCancel, onDone }) {
   );
 }
 
-function ProjectView({ p, program, contacts, addContact, setProject, schedule, notify, reload, isLead, archiveProject, setClientPm, removeClientPm }) {
+function ProjectView({ p, program, contacts, addContact, setProject, schedule, notify, reload, isLead, archiveProject, setClientPm, removeClientPm, isAppAdmin, commentColumns, currentUserEmail, addCommentColumn, setCommentColumn, moveCommentColumn, listArchivedActions }) {
   const [showArchiveConfirm, setShowArchiveConfirm] = useState(false);
   const Tr = TREND[p.trend] ?? TREND.flat, rag = RAG[p.health] ?? RAG.green;
 
@@ -1471,6 +1508,27 @@ function ProjectView({ p, program, contacts, addContact, setProject, schedule, n
     schedule.cancel(`action:${id}`);
     setProject(p.id, { actions: p.actions.filter((a) => a.id !== id) });
     try { await db.deleteAction(id); } catch (e) { notify(e.message); reload(); }
+  };
+
+  // A-1: not debounced and not scheduled through `schedule` — a comment commits
+  // once (on blur/Ctrl+Enter, already change-gated by CommentCell), never per
+  // keystroke, so there's no pending-write race to coalesce or cancel.
+  const addComment = async (actionId, columnId, body, authorName) => {
+    try {
+      const comment = await db.addActionComment(actionId, columnId, body, authorName);
+      setProject(p.id, {
+        actions: p.actions.map((a) => (a.id === actionId ? { ...a, comments: { ...a.comments, [columnId]: comment } } : a)),
+      });
+    } catch (e) {
+      notify(e.message);
+      throw e; // rethrown so CommentCell knows not to treat the draft as committed
+    }
+  };
+  const removeComment = async (commentId, deleterName) => {
+    try {
+      await db.softDeleteActionComment(commentId, deleterName);
+      await reload(); // simplest correct way to fall back to the prior entry without reimplementing history selection client-side
+    } catch (e) { notify(e.message); }
   };
 
   const setRow = (key, id, patch) => {
@@ -1508,6 +1566,15 @@ function ProjectView({ p, program, contacts, addContact, setProject, schedule, n
     { key: "carried", label: "Carried over", color: "#B45309", rows: p.actions.filter((a) => !a.closed && a.status === "carried") },
     { key: "closed", label: "Closed this week", color: "#9CA3AF", rows: p.actions.filter((a) => a.closed) },
   ];
+  // A-1: leads/admins only. Existing 4 sections get fixed widths; each active
+  // comment column gets a fixed width too — a variable column count can't
+  // live in a fixed-fraction grid-cols-12, so this switches to an explicit
+  // column template, wrapped in a horizontally-scrolling container.
+  const [showManageColumns, setShowManageColumns] = useState(false);
+  const [showArchive, setShowArchive] = useState(false);
+  const canManageComments = isLead || isAppAdmin;
+  const activeColumns = (commentColumns ?? []).filter((c) => !c.archived);
+  const gridTemplate = `minmax(280px,1fr) 140px 120px 110px ${activeColumns.map(() => "220px").join(" ")}`;
 
   return (
     <div className="max-w-5xl">
@@ -1598,24 +1665,41 @@ function ProjectView({ p, program, contacts, addContact, setProject, schedule, n
       <section className="mt-6">
         <div className="flex items-center justify-between mb-2">
           <h2 className="xb-head text-sm text-gray-700 flex items-center gap-2"><ListChecks size={15} /> Actions &amp; decisions</h2>
-          <button onClick={addAction} className="flex items-center gap-1 rounded border border-gray-200 px-2 py-1 text-xs text-gray-600 hover:bg-gray-50"><Plus size={13} /> Add action</button>
-        </div>
-        <div className="overflow-hidden rounded-lg border border-gray-200 bg-white">
-          <div className="xb-head grid grid-cols-12 gap-2 bg-gray-50 px-3 py-2 text-[11px] uppercase tracking-wide text-gray-400 border-b border-gray-100">
-            <div className="col-span-6">Action / decision</div><div className="col-span-2">Owner</div><div className="col-span-2">Due</div><div className="col-span-2 text-right pr-1">Status</div>
+          <div className="flex items-center gap-2">
+            {canManageComments && (
+              <>
+                <button onClick={() => setShowArchive(true)} className="flex items-center gap-1 rounded border border-gray-200 px-2 py-1 text-xs text-gray-600 hover:bg-gray-50"><Archive size={13} /> Archived actions</button>
+                <button onClick={() => setShowManageColumns(true)} className="flex items-center gap-1 rounded border border-gray-200 px-2 py-1 text-xs text-gray-600 hover:bg-gray-50"><Settings size={13} /> Manage comment columns</button>
+              </>
+            )}
+            <button onClick={addAction} className="flex items-center gap-1 rounded border border-gray-200 px-2 py-1 text-xs text-gray-600 hover:bg-gray-50"><Plus size={13} /> Add action</button>
           </div>
-          {groups.map((g) => (
-            <div key={g.key}>
-              <div className="xb-head px-3 py-1.5 text-[11px] bg-gray-50/60" style={{ color: g.color }}>{g.label} · {g.rows.length}</div>
-              {g.rows.length === 0 && <div className="px-3 py-2 text-xs text-gray-300">—</div>}
-              {g.rows.map((a) => (
-                <ActionRow key={a.id} a={a} contacts={contacts} addContact={addContact} setAction={setAction} removeAction={removeAction} />
-              ))}
+        </div>
+        <div className="overflow-x-auto rounded-lg border border-gray-200 bg-white">
+          <div style={{ minWidth: "fit-content" }}>
+            <div className="xb-head grid gap-2 bg-gray-50 px-3 py-2 text-[11px] uppercase tracking-wide text-gray-400 border-b border-gray-100" style={{ gridTemplateColumns: gridTemplate }}>
+              <div>Action / decision</div><div>Owner</div><div>Due</div><div className="text-right pr-1">Status</div>
+              {activeColumns.map((c) => <div key={c.id} className="truncate">{c.label}</div>)}
             </div>
-          ))}
+            {groups.map((g) => (
+              <div key={g.key}>
+                <div className="xb-head px-3 py-1.5 text-[11px] bg-gray-50/60" style={{ color: g.color }}>{g.label} · {g.rows.length}</div>
+                {g.rows.length === 0 && <div className="px-3 py-2 text-xs text-gray-300">—</div>}
+                {g.rows.map((a) => (
+                  <ActionRow key={a.id} a={a} contacts={contacts} addContact={addContact} setAction={setAction} removeAction={removeAction}
+                    commentColumns={activeColumns} gridTemplate={gridTemplate} canManageComments={canManageComments}
+                    currentUserEmail={currentUserEmail} addComment={addComment} removeComment={removeComment} />
+                ))}
+              </div>
+            ))}
+          </div>
         </div>
         <p className="mt-1.5 text-xs text-gray-400">Open actions carry forward on "Roll to next week"; closed ones drop off.</p>
       </section>
+      {showManageColumns && (
+        <ManageCommentColumnsDialog columns={commentColumns ?? []} onAdd={addCommentColumn} onChange={setCommentColumn} onMove={moveCommentColumn} onClose={() => setShowManageColumns(false)} />
+      )}
+      {showArchive && <ArchivedActionsDialog load={listArchivedActions} onClose={() => setShowArchive(false)} />}
 
       <div className="mt-6 grid grid-cols-1 lg:grid-cols-2 gap-4">
         <CodeList title="Milestones" rows={p.milestones} dateInputType="date" onChange={(id, patch) => setRow("milestones", id, patch)} onAdd={() => addRow("milestones")} onRemove={(id) => removeRow("milestones", id)} onMove={(id, dir) => moveRow("milestones", id, dir)} />
@@ -1630,18 +1714,18 @@ function ProjectView({ p, program, contacts, addContact, setProject, schedule, n
 // register's .map() into its own component so noteOpen (and OwnerField's/DueField's
 // own open state) can be real per-row useState — hooks can't safely live inside a
 // bare .map() callback since the number of rows varies render to render.
-function ActionRow({ a, contacts, addContact, setAction, removeAction }) {
+function ActionRow({ a, contacts, addContact, setAction, removeAction, commentColumns, gridTemplate, canManageComments, currentUserEmail, addComment, removeComment }) {
   const [noteOpen, setNoteOpen] = useState(false);
   const assignedContact = a.assigneeId ? contacts.find((c) => c.id === a.assigneeId) : null;
   const isExternalAssignee = assignedContact?.isExternal === true;
 
   return (
     <div className="border-t border-gray-50 group">
-      <div className="grid grid-cols-12 gap-2 items-start px-3 py-2 text-sm">
-        <div className={`col-span-6 min-w-0 ${a.closed ? "line-through text-gray-400" : ""}`}>
+      <div className="grid gap-2 items-start px-3 py-2 text-sm" style={{ gridTemplateColumns: gridTemplate }}>
+        <div className={`min-w-0 ${a.closed ? "line-through text-gray-400" : ""}`}>
           <AutoText value={a.text} onChange={(v) => setAction(a.id, { text: v })} placeholder="describe action or decision" submitOnEnter={false} />
         </div>
-        <div className="col-span-2 text-gray-600">
+        <div className="text-gray-600">
           <OwnerField
             value={a.owner} assigneeId={a.assigneeId} contacts={contacts}
             onOwnerChange={(v) => setAction(a.id, { owner: v })}
@@ -1650,12 +1734,12 @@ function ActionRow({ a, contacts, addContact, setAction, removeAction }) {
             onCreateContact={addContact}
           />
         </div>
-        <div className="col-span-2 text-gray-600">
+        <div className="text-gray-600">
           <DueField due={a.due} dueDate={a.dueDate}
             onDueChange={(v) => setAction(a.id, { due: v })}
             onDueDateChange={(v) => setAction(a.id, { dueDate: v })} />
         </div>
-        <div className="col-span-2 flex items-center justify-end gap-1">
+        <div className="flex items-center justify-end gap-1">
           {isExternalAssignee && (
             <button onClick={() => setNoteOpen((v) => !v)} title="External note"
               className="rounded p-1" style={noteOpen || a.externalNote ? { color: "#B45309", background: "#FEF3E2" } : { color: "#cbd5e1" }}>
@@ -1666,6 +1750,10 @@ function ActionRow({ a, contacts, addContact, setAction, removeAction }) {
             className="rounded p-1" style={a.closed ? { color: "#4F7A1F", background: "#EAF6DA" } : { color: "#cbd5e1" }}><Check size={14} /></button>
           <button onClick={() => removeAction(a.id)} title="Remove" className="rounded p-1 text-gray-300 hover:text-red-500 hover:bg-red-50 opacity-0 group-hover:opacity-100"><X size={14} /></button>
         </div>
+        {commentColumns.map((col) => (
+          <CommentCell key={col.id} action={a} column={col} canManage={canManageComments}
+            currentUserEmail={currentUserEmail} addComment={addComment} removeComment={removeComment} />
+        ))}
       </div>
       {isExternalAssignee && noteOpen && (
         <div className="mx-3 mb-2 rounded border p-2.5 text-xs" style={{ borderColor: "#FDE9C8", background: "#FFFBF3" }}>
@@ -1681,6 +1769,216 @@ function ActionRow({ a, contacts, addContact, setAction, removeAction }) {
             className="w-full rounded border border-gray-200 bg-white px-2 py-1.5 text-xs outline-none focus:ring-1" style={{ outlineColor: ACCENT }} />
         </div>
       )}
+    </div>
+  );
+}
+
+// DD Mon YYYY HH:mm — distinct from formatDateLabel (day+month only, used for
+// milestone/phase dates elsewhere), since a comment's timestamp also needs the
+// year and time-of-day to disambiguate history entries from different days.
+function formatCommentTimestamp(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString(undefined, { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+/* ---------- A-1: comment columns (current value + history) ---------- */
+
+// Local draft, committed on blur/Ctrl+Enter only if it actually changed —
+// deliberately NOT wired into the 400ms per-keystroke debouncer every other
+// field on this row uses (see ProjectView.addComment).
+function CommentCell({ action, column, canManage, currentUserEmail, addComment, removeComment }) {
+  const current = action.comments[column.id];
+  const [draft, setDraft] = useState(current?.body ?? "");
+  const [saving, setSaving] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const committedRef = useRef(current?.body ?? "");
+
+  // Pick up another user's newer comment (arriving via reload) as long as we
+  // don't have an unsaved edit of our own sitting in the box.
+  useEffect(() => {
+    if (draft === committedRef.current) {
+      committedRef.current = current?.body ?? "";
+      setDraft(current?.body ?? "");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current?.body]);
+
+  async function commit() {
+    const { shouldCommit, trimmed } = resolveCommentCommit(draft, committedRef.current);
+    if (!shouldCommit) { if (!draft.trim()) setDraft(committedRef.current); return; }
+    setSaving(true);
+    try {
+      await addComment(action.id, column.id, trimmed, currentUserEmail);
+      committedRef.current = trimmed;
+    } catch {
+      // addComment already surfaced the error via notify(); keep the draft so nothing typed is lost.
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="min-w-0">
+      <AutoText value={draft} onChange={setDraft} placeholder="Add comment…" submitOnEnter={false}
+        onBlur={commit} onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); e.target.blur(); } }} />
+      <div className="mt-0.5 flex items-center gap-1 text-[10px] text-gray-400">
+        <span className="truncate">{saving ? "Saving…" : current ? `${current.authorName} · ${formatCommentTimestamp(current.createdAt)}` : ""}</span>
+        <button onClick={() => setShowHistory(true)} title="Comment history" className="ml-auto shrink-0 text-gray-300 hover:text-gray-600"><Clock size={11} /></button>
+      </div>
+      {showHistory && (
+        <CommentHistoryPopover actionId={action.id} columnId={column.id} canManage={canManage} currentUserEmail={currentUserEmail} removeComment={removeComment} onClose={() => setShowHistory(false)} />
+      )}
+    </div>
+  );
+}
+
+function CommentHistoryPopover({ actionId, columnId, canManage, currentUserEmail, removeComment, onClose }) {
+  const [entries, setEntries] = useState(null); // null = loading
+  const [error, setError] = useState("");
+
+  const load = () => {
+    db.listActionCommentHistory(actionId, columnId).then(setEntries).catch((e) => setError(e.message));
+  };
+  useEffect(load, [actionId, columnId]);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 px-4" onClick={onClose}>
+      <div className="w-full max-w-md rounded-lg bg-white p-4 shadow-xl max-h-[70vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+        <div className="mb-2 flex items-center justify-between">
+          <span className="xb-head text-sm text-black">Comment history</span>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-700"><X size={16} /></button>
+        </div>
+        {error && <p className="text-xs text-red-500">{error}</p>}
+        {entries === null ? (
+          <p className="text-xs text-gray-400">Loading…</p>
+        ) : entries.length === 0 ? (
+          <p className="text-xs text-gray-300">No history yet.</p>
+        ) : (
+          <div className="space-y-2">
+            {entries.map((entry) => (
+              <div key={entry.id} className="rounded border border-gray-100 p-2 text-xs">
+                <div className="mb-1 flex items-center justify-between text-gray-400">
+                  <span>{entry.authorName} · {formatCommentTimestamp(entry.createdAt)}</span>
+                  {canManage && !entry.deletedAt && (
+                    <button onClick={async () => { await removeComment(entry.id, currentUserEmail); load(); }} title="Remove" className="text-gray-300 hover:text-red-500"><Trash2 size={12} /></button>
+                  )}
+                </div>
+                {entry.deletedAt ? (
+                  <p className="italic text-gray-400">Comment removed by {entry.deletedByName || "an admin"}</p>
+                ) : (
+                  <p className="whitespace-pre-wrap text-gray-700">{entry.body}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// Leads/admins only: add, rename, reorder, archive, and set visible_to/editable_by
+// for a program's comment columns. Archived columns hide from the Actions table
+// but keep their history (never deleted).
+function ManageCommentColumnsDialog({ columns, onAdd, onChange, onMove, onClose }) {
+  const [newLabel, setNewLabel] = useState("");
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 px-4">
+      <div className="w-full max-w-lg rounded-lg bg-white p-5 shadow-xl max-h-[80vh] overflow-y-auto">
+        <div className="mb-3 flex items-center justify-between">
+          <span className="xb-head text-sm text-black">Manage comment columns</span>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-700"><X size={16} /></button>
+        </div>
+        <div className="space-y-2">
+          {columns.map((c, i) => (
+            <div key={c.id} className="rounded border border-gray-200 p-2">
+              <div className="flex items-center gap-2">
+                <Inp value={c.label} onChange={(v) => onChange(c.id, { label: v })} placeholder="Column label" className="flex-1 text-sm" />
+                <ReorderButtons onUp={() => onMove(c.id, -1)} onDown={() => onMove(c.id, 1)} canUp={i > 0} canDown={i < columns.length - 1} />
+                <button onClick={() => onChange(c.id, { archived: !c.archived })} title={c.archived ? "Unarchive" : "Archive"}
+                  className={`rounded px-2 py-1 text-xs ${c.archived ? "text-gray-400" : "text-gray-600"} border border-gray-200 hover:bg-gray-50`}>
+                  {c.archived ? "Archived" : "Archive"}
+                </button>
+              </div>
+              <div className="mt-1.5 flex gap-3 text-[11px] text-gray-500">
+                <label className="flex items-center gap-1">Visible to
+                  <select value={c.visibleTo} onChange={(e) => onChange(c.id, { visibleTo: e.target.value })} className="rounded border border-gray-200 bg-white px-1 py-0.5 text-[11px] outline-none">
+                    <option value="internal">Internal</option>
+                    <option value="everyone">Everyone</option>
+                  </select>
+                </label>
+                <label className="flex items-center gap-1">Editable by
+                  <select value={c.editableBy} onChange={(e) => onChange(c.id, { editableBy: e.target.value })} className="rounded border border-gray-200 bg-white px-1 py-0.5 text-[11px] outline-none">
+                    <option value="internal">Internal</option>
+                    <option value="external">External</option>
+                    <option value="everyone">Everyone</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          ))}
+          <div className="flex items-center gap-2">
+            <Inp value={newLabel} onChange={setNewLabel} placeholder="New column label (e.g. Client comments)" className="flex-1 rounded border border-gray-200 px-2 py-1 text-sm" />
+            <button onClick={() => { onAdd(newLabel); setNewLabel(""); }} disabled={!newLabel.trim()}
+              className="flex items-center gap-1 rounded border border-gray-200 px-2 py-1 text-xs text-gray-600 hover:bg-gray-50 disabled:opacity-40"><Plus size={13} /> Add</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Leads/admins only: read-only browse of hard-deleted actions (manual deletes
+// and roll_program_week's weekly closed-action purge), each with its full
+// comment history as it stood at deletion time.
+function ArchivedActionsDialog({ load, onClose }) {
+  const [rows, setRows] = useState(null);
+  const [error, setError] = useState("");
+  const [query, setQuery] = useState("");
+  useEffect(() => { load().then(setRows).catch((e) => setError(e.message)); }, [load]);
+
+  const filtered = (rows ?? []).filter((r) => !query.trim() || (r.action.body ?? "").toLowerCase().includes(query.trim().toLowerCase()));
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 px-4">
+      <div className="w-full max-w-2xl rounded-lg bg-white p-5 shadow-xl max-h-[80vh] overflow-y-auto">
+        <div className="mb-3 flex items-center justify-between">
+          <span className="xb-head text-sm text-black">Archived actions</span>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-700"><X size={16} /></button>
+        </div>
+        <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search archived actions…"
+          className="mb-3 w-full rounded border border-gray-200 px-2 py-1 text-sm outline-none" />
+        {error && <p className="text-xs text-red-500">{error}</p>}
+        {rows === null ? (
+          <p className="text-xs text-gray-400">Loading…</p>
+        ) : filtered.length === 0 ? (
+          <p className="text-xs text-gray-300">No archived actions{query ? " match that search" : ""}.</p>
+        ) : (
+          <div className="space-y-2">
+            {filtered.map((r) => (
+              <div key={r.id} className="rounded border border-gray-200 p-2.5 text-xs">
+                <div className="flex items-center justify-between text-gray-400">
+                  <span>Archived {formatCommentTimestamp(r.archivedAt)} · {r.archivedReason}</span>
+                  <span>{ACTION_STATUS_LABELS[r.action.status] ?? r.action.status}</span>
+                </div>
+                <p className="mt-1 text-sm text-gray-700">{r.action.body || "—"}</p>
+                <p className="text-gray-400">{r.action.owner}{r.action.due ? ` · ${r.action.due}` : ""}</p>
+                {r.comments.length > 0 && (
+                  <div className="mt-1.5 space-y-1 border-t border-gray-100 pt-1.5">
+                    {r.comments.map((c) => (
+                      <div key={c.id} className="text-gray-500">
+                        <span className="text-gray-400">{c.author_name} · {formatCommentTimestamp(c.created_at)}:</span> {c.deleted_at ? <em>removed</em> : c.body}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
