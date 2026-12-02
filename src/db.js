@@ -960,9 +960,11 @@ async function functionsErrorMessage(error, fallback) {
 // Both call the admin-password-account Edge Function — the RPC-style PermissionError
 // wrapping here just mirrors every other admin write in this module; the function
 // itself (not this wrapper) is what actually enforces admin-only via is_app_admin().
-export async function createPasswordAccount(email, assignments) {
+// password: optional — admin can type a specific one instead of letting the
+// Edge Function generate one; omitted/blank falls back to auto-generated.
+export async function createPasswordAccount(email, assignments, password) {
   const { data, error } = await supabase.functions.invoke("admin-password-account", {
-    body: { action: "create", email, assignments },
+    body: { action: "create", email, assignments, password: password || undefined },
   });
   if (error) throw new PermissionError(await functionsErrorMessage(error, "Couldn't create the account."));
   return data; // { ok, email, tempPassword }

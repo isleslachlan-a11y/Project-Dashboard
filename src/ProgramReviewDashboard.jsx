@@ -4815,6 +4815,7 @@ function ExternalAccountsTab() {
   const [accounts, setAccounts] = useState(null);
   const [loadErr, setLoadErr] = useState("");
   const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [assignments, setAssignments] = useState({ programs: [], projects: [] });
   const [pickerKey, setPickerKey] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -4832,8 +4833,9 @@ function ExternalAccountsTab() {
     setBusy(true);
     setFormErr("");
     try {
-      const result = await db.createPasswordAccount(email.trim(), assignments);
+      const result = await db.createPasswordAccount(email.trim(), assignments, password.trim());
       setEmail("");
+      setPassword("");
       setAssignments({ programs: [], projects: [] });
       setPickerKey((k) => k + 1);
       await refresh();
@@ -4866,6 +4868,12 @@ function ExternalAccountsTab() {
           <div className="xb-head text-[10px] uppercase tracking-wide text-gray-400 mb-1.5">Email</div>
           <input value={email} onChange={(e) => setEmail(e.target.value)} type="email" required placeholder="name@partner.com"
             className="w-full rounded border border-gray-200 px-2 py-1.5 text-sm outline-none focus:ring-1" style={{ outlineColor: ACCENT }} />
+        </div>
+        <div className="mt-3 max-w-xs">
+          <div className="xb-head text-[10px] uppercase tracking-wide text-gray-400 mb-1.5">Password (optional)</div>
+          <input value={password} onChange={(e) => setPassword(e.target.value)} type="text" placeholder="Leave blank to auto-generate"
+            className="w-full rounded border border-gray-200 px-2 py-1.5 text-sm outline-none focus:ring-1" style={{ outlineColor: ACCENT }} />
+          <p className="mt-1 text-[10px] text-gray-400">Must include a lowercase letter, an uppercase letter, a number, and a symbol.</p>
         </div>
         <div className="mt-3">
           <div className="xb-head text-[10px] uppercase tracking-wide text-gray-400 mb-1.5">Access</div>
